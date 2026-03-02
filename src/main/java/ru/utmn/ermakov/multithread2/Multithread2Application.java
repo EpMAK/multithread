@@ -1,171 +1,140 @@
 package ru.utmn.ermakov.multithread2;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.time.LocalTime;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class Multithread2Application {
-    private static final List<String> DEFAULT_URLS = List.of(
-        "https://jsonplaceholder.typicode.com/posts/1",
-        "https://jsonplaceholder.typicode.com/posts/2",
-        "https://jsonplaceholder.typicode.com/posts/3",
-        "https://jsonplaceholder.typicode.com/posts/4",
-        "https://jsonplaceholder.typicode.com/posts/5",
-        "https://jsonplaceholder.typicode.com/posts/6",
-        "https://jsonplaceholder.typicode.com/posts/7",
-        "https://jsonplaceholder.typicode.com/posts/8",
-        "https://jsonplaceholder.typicode.com/posts/9",
-        "https://jsonplaceholder.typicode.com/posts/10",
-        "https://jsonplaceholder.typicode.com/comments/1",
-        "https://jsonplaceholder.typicode.com/comments/2",
-        "https://jsonplaceholder.typicode.com/comments/3",
-        "https://jsonplaceholder.typicode.com/comments/4",
-        "https://jsonplaceholder.typicode.com/comments/5",
-        "https://jsonplaceholder.typicode.com/todos/1",
-        "https://jsonplaceholder.typicode.com/todos/2",
-        "https://jsonplaceholder.typicode.com/users/1",
-        "https://jsonplaceholder.typicode.com/albums/1",
-        "https://jsonplaceholder.typicode.com/photos/1"
-    );
+    public static void main(String[] args) throws InterruptedException {
+        System.out.println("=== Лабораторная: Future, invokeAll, ScheduledExecutorService ===\n");
 
-    public static void main(String[] args) {
-        List<String> urls = args.length > 0 ? List.of(args) : DEFAULT_URLS;
-        ThreadPoolExecutor executor = createExecutor();
-        HttpClient client = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
-            .executor(executor)
-            .version(HttpClient.Version.HTTP_1_1)
-            .build();
-
-        try {
-            System.out.println("=== Асинхронные HTTP-запросы через ThreadPoolExecutor ===");
-            System.out.println("URL в обработке: " + urls.size());
-            printExecutorConfig(executor);
-            System.out.println();
-
-            List<CompletableFuture<RequestResult>> futures = new ArrayList<>();
-            for (String url : urls) {
-                futures.add(sendAsync(client, url));
-            }
-
-            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-            List<RequestResult> results = futures.stream().map(CompletableFuture::join).toList();
-
-            printResults(results);
-            printSummary(results);
-        } finally {
-            shutdownExecutor(executor);
-        }
+        runFutureCancellationDemo();
+        runInvokeAllDemo();
+        runScheduledDemo();
+        runPeriodicDataAggregatorDemo();
     }
 
-    private static ThreadPoolExecutor createExecutor() {
-        int corePoolSize = 4;
-        int maxPoolSize = 8;
-        long keepAliveSeconds = 30;
-        int queueCapacity = 100;
-
-        ThreadFactory factory = new ThreadFactory() {
-            private final AtomicInteger counter = new AtomicInteger(1);
-
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "http-worker-" + counter.getAndIncrement());
-                thread.setDaemon(false);
-                return thread;
-            }
-        };
-
-        return new ThreadPoolExecutor(
-            corePoolSize,
-            maxPoolSize,
-            keepAliveSeconds,
-            TimeUnit.SECONDS,
-            new LinkedBlockingQueue<>(queueCapacity),
-            factory,
-            new ThreadPoolExecutor.CallerRunsPolicy()
-        );
-    }
-
-    private static CompletableFuture<RequestResult> sendAsync(HttpClient client, String url) {
-        HttpRequest request;
+    private static void runFutureCancellationDemo() throws InterruptedException {
+        System.out.println("=== 1) Future и отмена долгой задачи ===");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .GET()
-                .timeout(Duration.ofSeconds(10))
-                .build();
-        } catch (Exception e) {
-            return CompletableFuture.completedFuture(new RequestResult(url, -1, 0L, "Invalid URL: " + e.getMessage()));
-        }
-
-        long startedAt = System.nanoTime();
-
-        return client.sendAsync(request, HttpResponse.BodyHandlers.discarding())
-            .orTimeout(12, TimeUnit.SECONDS)
-            .handle((response, throwable) -> {
-                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
-                if (throwable != null) {
-                    return new RequestResult(url, -1, elapsedMs, throwable.getClass().getSimpleName());
+            Future<String> future = pool.submit(() -> {
+                long started = System.nanoTime();
+                try {
+                    // Долгая задача: до 8 секунд с периодическими точками прерывания.
+                    for (int i = 0; i < 16; i++) {
+                        Thread.sleep(500);
+                    }
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                    return "Задача завершилась за " + elapsedMs + " ms";
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedException("Долгая задача прервана по cancel(true)");
                 }
-                return new RequestResult(url, response.statusCode(), elapsedMs, "-");
             });
-    }
 
-    private static void printExecutorConfig(ThreadPoolExecutor executor) {
-        System.out.println("Конфигурация пула:");
-        System.out.println("- corePoolSize: " + executor.getCorePoolSize());
-        System.out.println("- maximumPoolSize: " + executor.getMaximumPoolSize());
-        System.out.println("- keepAliveTime(sec): " + executor.getKeepAliveTime(TimeUnit.SECONDS));
-        System.out.println("- queueCapacity: 100");
-        System.out.println("- rejectionPolicy: CallerRunsPolicy");
-    }
+            Thread.sleep(2500);
+            boolean cancelled = future.cancel(true);
 
-    private static void printResults(List<RequestResult> results) {
-        System.out.println("Результаты по URL:");
-        for (RequestResult result : results) {
-            System.out.printf("- %-60s | status=%3d | time=%4d ms | error=%s%n",
-                trimUrl(result.url),
-                result.statusCode,
-                result.elapsedMs,
-                result.error
-            );
+            System.out.println("cancel(true) вернул: " + cancelled);
+            System.out.println("future.isCancelled(): " + future.isCancelled());
+            System.out.println("future.isDone(): " + future.isDone());
+
+            try {
+                System.out.println("future.get(): " + future.get());
+            } catch (CancellationException e) {
+                System.out.println("future.get() -> CancellationException (ожидаемо)");
+            } catch (ExecutionException e) {
+                System.out.println("future.get() -> ExecutionException: " + e.getMessage());
+            }
+        } finally {
+            shutdownExecutor(pool, "futurePool");
         }
         System.out.println();
     }
 
-    private static void printSummary(List<RequestResult> results) {
-        long success = results.stream().filter(r -> r.statusCode > 0).count();
-        long failed = results.size() - success;
+    private static void runInvokeAllDemo() throws InterruptedException {
+        System.out.println("=== 2) invokeAll() для 5 задач со случайной длительностью ===");
+        ExecutorService pool = Executors.newFixedThreadPool(5);
+        try {
+            List<java.util.concurrent.Callable<Integer>> tasks = new ArrayList<>();
+            for (int i = 1; i <= 5; i++) {
+                int taskId = i;
+                tasks.add(() -> {
+                    int delaySec = ThreadLocalRandom.current().nextInt(1, 4);
+                    Thread.sleep(delaySec * 1000L);
+                    return taskId * 10 + delaySec;
+                });
+            }
 
-        double avgMs = results.stream().mapToLong(r -> r.elapsedMs).average().orElse(0.0);
-        RequestResult fastest = results.stream().min(Comparator.comparingLong(r -> r.elapsedMs)).orElseThrow();
-        RequestResult slowest = results.stream().max(Comparator.comparingLong(r -> r.elapsedMs)).orElseThrow();
+            long started = System.nanoTime();
+            List<Future<Integer>> futures = pool.invokeAll(tasks);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
 
-        System.out.println("Сводка:");
-        System.out.println("- всего запросов: " + results.size());
-        System.out.println("- успешных: " + success);
-        System.out.println("- с ошибкой: " + failed);
-        System.out.printf("- среднее время: %.2f ms%n", avgMs);
-        System.out.printf("- самый быстрый: %s (%d ms)%n", trimUrl(fastest.url), fastest.elapsedMs);
-        System.out.printf("- самый медленный: %s (%d ms)%n", trimUrl(slowest.url), slowest.elapsedMs);
+            int sum = 0;
+            for (int i = 0; i < futures.size(); i++) {
+                try {
+                    int value = futures.get(i).get();
+                    sum += value;
+                    System.out.println("task-" + (i + 1) + " result=" + value);
+                } catch (ExecutionException e) {
+                    System.out.println("task-" + (i + 1) + " failed: " + e.getCause());
+                }
+            }
+
+            System.out.println("Общее время invokeAll: " + elapsedMs + " ms");
+            System.out.println("Сумма результатов: " + sum);
+        } finally {
+            shutdownExecutor(pool, "invokeAllPool");
+        }
+        System.out.println();
     }
 
-    private static String trimUrl(String url) {
-        return url.length() <= 58 ? url : url.substring(0, 55) + "...";
+    private static void runScheduledDemo() throws InterruptedException {
+        System.out.println("=== 3) ScheduledExecutorService: периодическая фоновая задача ===");
+        ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+        try {
+            AtomicInteger tick = new AtomicInteger(0);
+            ScheduledFuture<?> monitorFuture = scheduler.scheduleAtFixedRate(() -> {
+                int current = tick.incrementAndGet();
+                System.out.println("[monitor] tick=" + current + " time=" + LocalTime.now());
+            }, 0, 1, TimeUnit.SECONDS);
+
+            Thread.sleep(4200);
+            boolean cancelled = monitorFuture.cancel(false);
+            System.out.println("Периодическая задача остановлена: " + cancelled);
+        } finally {
+            shutdownExecutor(scheduler, "scheduler");
+        }
+        System.out.println();
     }
 
-    private static void shutdownExecutor(ThreadPoolExecutor executor) {
+    private static void runPeriodicDataAggregatorDemo() throws InterruptedException {
+        System.out.println("=== 4) PeriodicDataAggregator ===");
+
+        List<String> ids = List.of("USD", "EUR", "RUB", "KZT", "CNY", "JPY");
+        PeriodicDataAggregator aggregator = new PeriodicDataAggregator(ids, 2);
+
+        aggregator.start();
+        Thread.sleep(7000);
+        aggregator.stop();
+
+        System.out.println("Циклов агрегации выполнено: " + aggregator.getCycles());
+        System.out.println();
+    }
+
+    private static void shutdownExecutor(ExecutorService executor, String name) {
         executor.shutdown();
         try {
             if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
@@ -175,8 +144,82 @@ public class Multithread2Application {
             executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
+        System.out.println(name + " shutdown complete");
     }
 
-    private record RequestResult(String url, int statusCode, long elapsedMs, String error) {
+    private static final class PeriodicDataAggregator {
+        private final List<String> entityIds;
+        private final int periodSeconds;
+        private final ScheduledExecutorService scheduler;
+        private final ExecutorService workers;
+        private final AtomicInteger cycles = new AtomicInteger(0);
+        private volatile ScheduledFuture<?> scheduledTask;
+
+        private PeriodicDataAggregator(List<String> entityIds, int periodSeconds) {
+            this.entityIds = entityIds;
+            this.periodSeconds = periodSeconds;
+            this.scheduler = Executors.newScheduledThreadPool(1);
+            this.workers = Executors.newFixedThreadPool(4);
+        }
+
+        public void start() {
+            scheduledTask = scheduler.scheduleAtFixedRate(this::aggregateOnce, 0, periodSeconds, TimeUnit.SECONDS);
+        }
+
+        public void stop() {
+            if (scheduledTask != null) {
+                scheduledTask.cancel(false);
+            }
+            shutdownExecutor(scheduler, "aggregatorScheduler");
+            shutdownExecutor(workers, "aggregatorWorkers");
+        }
+
+        public int getCycles() {
+            return cycles.get();
+        }
+
+        private void aggregateOnce() {
+            int cycle = cycles.incrementAndGet();
+            System.out.println("[aggregator] cycle=" + cycle + " started");
+
+            List<CompletableFuture<Void>> futures = new ArrayList<>();
+            for (String id : entityIds) {
+                CompletableFuture<Void> future = CompletableFuture
+                    .supplyAsync(() -> fetchEntityData(id), workers)
+                    .handle((data, throwable) -> {
+                        if (throwable != null) {
+                            System.out.println("[aggregator] " + id + " -> ERROR: " + throwable.getCause().getMessage());
+                        } else {
+                            System.out.println("[aggregator] " + id + " -> value=" + data.value + ", latency=" + data.latencyMs + " ms");
+                        }
+                        return null;
+                    });
+                futures.add(future);
+            }
+
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            System.out.println("[aggregator] cycle=" + cycle + " finished");
+        }
+
+        private EntityData fetchEntityData(String id) {
+            try {
+                int latency = ThreadLocalRandom.current().nextInt(150, 900);
+                Thread.sleep(latency);
+
+                // Имитация нестабильного внешнего источника.
+                if (ThreadLocalRandom.current().nextInt(100) < 25) {
+                    throw new IllegalStateException("Внешний источник недоступен");
+                }
+
+                double value = ThreadLocalRandom.current().nextDouble(10.0, 200.0);
+                return new EntityData(id, value, latency);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Операция прервана");
+            }
+        }
+    }
+
+    private record EntityData(String id, double value, int latencyMs) {
     }
 }
