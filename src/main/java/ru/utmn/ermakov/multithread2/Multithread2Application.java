@@ -1,53 +1,69 @@
 package ru.utmn.ermakov.multithread2;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class Multithread2Application {
+    private static final int BUFFER_CAPACITY = 128;
     private static final int PRODUCER_THREADS = 4;
-    private static final int CONSUMER_THREADS = 3;
-    private static final int ITEMS_PER_PRODUCER = 80_000;
-    private static final int UNIQUE_KEY_BOUND = 180_000;
+    private static final int CONSUMER_THREADS = 4;
+    private static final int ITEMS_PER_PRODUCER = 200_000;
+    private static final int POISON_PILL = Integer.MIN_VALUE;
 
-    private static final int ACCOUNTS_COUNT = 20;
-    private static final int INITIAL_BALANCE = 100_000;
-    private static final int TRANSFER_THREADS = 8;
-    private static final int TRANSFERS_PER_THREAD = 120_000;
+    public static void main(String[] args) throws InterruptedException {
+        System.out.println("=== Лабораторная 5: потокобезопасный BoundedBuffer ===\n");
 
-    public static void main(String[] args) {
-        try {
-            System.out.println("=== Лабораторная: DataCollector и банковские переводы ===\n");
-            DataCollectorResult collectorResult = runDataCollectorScenario();
-            printCollectorResult(collectorResult);
+        BenchmarkResult lockResult = runScenario(new LockBoundedBuffer<>(BUFFER_CAPACITY), "ReentrantLock + Condition");
+        BenchmarkResult synchronizedResult = runScenario(
+            new SynchronizedBoundedBuffer<>(BUFFER_CAPACITY),
+            "synchronized + wait/notifyAll"
+        );
 
-            TransferRun unsafeRun = runTransferBenchmark(false);
-            TransferRun safeRun = runTransferBenchmark(true);
-            printTransferResults(unsafeRun, safeRun);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Главный поток прерван", e);
-        }
+        printResults(lockResult, synchronizedResult);
     }
 
-    private static DataCollectorResult runDataCollectorScenario() throws InterruptedException {
-        DataCollector collector = new DataCollector();
-        List<Thread> consumers = new ArrayList<>();
+    private static BenchmarkResult runScenario(BoundedBuffer<Integer> buffer, String label) throws InterruptedException {
+        int totalProduced = PRODUCER_THREADS * ITEMS_PER_PRODUCER;
+        AtomicLong producedSum = new AtomicLong(0);
+        AtomicLong consumedSum = new AtomicLong(0);
+        AtomicLong consumedCount = new AtomicLong(0);
+
         List<Thread> producers = new ArrayList<>();
+        List<Thread> consumers = new ArrayList<>();
+
+        long start = System.nanoTime();
+
+        for (int i = 0; i < PRODUCER_THREADS; i++) {
+            Thread producer = new Thread(() -> {
+                ThreadLocalRandom random = ThreadLocalRandom.current();
+                try {
+                    for (int n = 0; n < ITEMS_PER_PRODUCER; n++) {
+                        int value = random.nextInt(1, 101);
+                        buffer.put(value);
+                        producedSum.addAndGet(value);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "producer-" + (i + 1));
+            producers.add(producer);
+            producer.start();
+        }
 
         for (int i = 0; i < CONSUMER_THREADS; i++) {
             Thread consumer = new Thread(() -> {
                 try {
                     while (true) {
-                        Item item = collector.waitForNextItem();
-                        if (item == null) {
+                        Integer item = buffer.take();
+                        if (item == null || item == POISON_PILL) {
                             return;
                         }
-                        // Имитация чтения/обработки данных.
-                        consume(item);
+                        consumedSum.addAndGet(item);
+                        consumedCount.incrementAndGet();
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -57,232 +73,194 @@ public class Multithread2Application {
             consumer.start();
         }
 
-        for (int i = 0; i < PRODUCER_THREADS; i++) {
-            int producerIndex = i;
-            Thread producer = new Thread(() -> {
-                Random random = new Random(20260302L + producerIndex);
-                for (int n = 0; n < ITEMS_PER_PRODUCER; n++) {
-                    String key = "key-" + random.nextInt(UNIQUE_KEY_BOUND);
-                    Item item = new Item(key, random.nextInt(10_000));
-                    collector.collectItem(item);
-                }
-            }, "producer-" + (i + 1));
-            producers.add(producer);
-            producer.start();
-        }
-
         for (Thread producer : producers) {
             producer.join();
         }
-        collector.markProducersFinished();
+
+        for (int i = 0; i < CONSUMER_THREADS; i++) {
+            buffer.put(POISON_PILL);
+        }
 
         for (Thread consumer : consumers) {
             consumer.join();
         }
 
-        int totalProduced = PRODUCER_THREADS * ITEMS_PER_PRODUCER;
-        return new DataCollectorResult(
-            totalProduced,
-            collector.getProcessedCount(),
-            collector.getStoredItemsCount(),
-            collector.getUniqueKeysCount()
-        );
-    }
-
-    private static void consume(Item item) {
-        int ignored = item.payload() * 2;
-        if (ignored < 0) {
-            throw new IllegalStateException("Недостижимая ветка");
-        }
-    }
-
-    private static TransferRun runTransferBenchmark(boolean synchronizedMode) throws InterruptedException {
-        List<BankAccount> accounts = new ArrayList<>();
-        for (int i = 0; i < ACCOUNTS_COUNT; i++) {
-            accounts.add(new BankAccount(i, INITIAL_BALANCE));
-        }
-
-        List<Thread> workers = new ArrayList<>();
-        long start = System.nanoTime();
-        for (int i = 0; i < TRANSFER_THREADS; i++) {
-            Thread worker = new Thread(() -> runTransfers(accounts, synchronizedMode), (synchronizedMode ? "safe" : "unsafe") + "-worker-" + (i + 1));
-            workers.add(worker);
-            worker.start();
-        }
-
-        for (Thread worker : workers) {
-            worker.join();
-        }
+        buffer.close();
         long elapsed = System.nanoTime() - start;
 
-        long total = 0L;
-        long minBalance = Long.MAX_VALUE;
-        for (BankAccount account : accounts) {
-            long balance = synchronizedMode ? account.getBalanceSafely() : account.balance;
-            total += balance;
-            minBalance = Math.min(minBalance, balance);
-        }
-
-        long expectedTotal = (long) ACCOUNTS_COUNT * INITIAL_BALANCE;
-        return new TransferRun(
-            synchronizedMode ? "synchronized transfer (safe)" : "unsynchronized transfer (unsafe)",
+        return new BenchmarkResult(
+            label,
             elapsed,
-            expectedTotal,
-            total,
-            minBalance
+            totalProduced,
+            producedSum.get(),
+            consumedCount.get(),
+            consumedSum.get()
         );
     }
 
-    private static void runTransfers(List<BankAccount> accounts, boolean synchronizedMode) {
-        ThreadLocalRandom random = ThreadLocalRandom.current();
-        for (int i = 0; i < TRANSFERS_PER_THREAD; i++) {
-            int fromIdx = random.nextInt(accounts.size());
-            int toIdx = random.nextInt(accounts.size());
-            if (fromIdx == toIdx) {
-                continue;
-            }
-            int amount = random.nextInt(1, 100);
-            BankAccount from = accounts.get(fromIdx);
-            BankAccount to = accounts.get(toIdx);
-            if (synchronizedMode) {
-                transferWithOrder(from, to, amount);
-            } else {
-                transferWithoutSync(from, to, amount);
-            }
+    private static void printResults(BenchmarkResult lockResult, BenchmarkResult synchronizedResult) {
+        printOne(lockResult);
+        printOne(synchronizedResult);
+
+        double lockMs = lockResult.elapsedNs / 1_000_000.0;
+        double syncMs = synchronizedResult.elapsedNs / 1_000_000.0;
+
+        System.out.println("=== Сравнение производительности ===");
+        System.out.printf("ReentrantLock + Condition: %.3f мс%n", lockMs);
+        System.out.printf("synchronized + wait/notifyAll: %.3f мс%n", syncMs);
+        if (lockMs < syncMs) {
+            System.out.printf("ReentrantLock быстрее примерно в %.2f раза.%n", syncMs / lockMs);
+        } else {
+            System.out.printf("synchronized быстрее примерно в %.2f раза.%n", lockMs / syncMs);
         }
     }
 
-    // Некорректный пример: гонки данных и возможная потеря обновлений.
-    private static void transferWithoutSync(BankAccount from, BankAccount to, int amount) {
-        if (from.balance >= amount) {
-            from.balance -= amount;
-            to.balance += amount;
-        }
+    private static void printOne(BenchmarkResult result) {
+        System.out.println("[" + result.label + "]");
+        System.out.printf("Время: %.3f мс%n", result.elapsedNs / 1_000_000.0);
+        System.out.println("Запланировано элементов: " + result.totalProduced);
+        System.out.println("Потреблено элементов: " + result.consumedCount);
+        System.out.println("Сумма произведённых значений: " + result.producedSum);
+        System.out.println("Сумма потреблённых значений: " + result.consumedSum);
+        System.out.println("Корректность количества: " + (result.totalProduced == result.consumedCount));
+        System.out.println("Корректность суммы: " + (result.producedSum == result.consumedSum));
+        System.out.println();
     }
 
-    // Корректный пример: единый порядок захвата блокировок предотвращает deadlock.
-    private static void transferWithOrder(BankAccount from, BankAccount to, int amount) {
-        BankAccount first = from.id < to.id ? from : to;
-        BankAccount second = from.id < to.id ? to : from;
-        synchronized (first) {
-            synchronized (second) {
-                if (from.balance >= amount) {
-                    from.balance -= amount;
-                    to.balance += amount;
+    private interface BoundedBuffer<T> {
+        void put(T item) throws InterruptedException;
+
+        T take() throws InterruptedException;
+
+        void close();
+    }
+
+    // Потокобезопасный буфер на основе ReentrantLock и двух Condition.
+    private static final class LockBoundedBuffer<T> implements BoundedBuffer<T> {
+        private final Object[] elements;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition notFull = lock.newCondition();
+        private final Condition notEmpty = lock.newCondition();
+        private int head = 0;
+        private int tail = 0;
+        private int count = 0;
+        private boolean closed = false;
+
+        private LockBoundedBuffer(int capacity) {
+            this.elements = new Object[capacity];
+        }
+
+        @Override
+        public void put(T item) throws InterruptedException {
+            lock.lock();
+            try {
+                while (count == elements.length && !closed) {
+                    notFull.await();
                 }
+                if (closed) {
+                    throw new IllegalStateException("Буфер закрыт");
+                }
+                elements[tail] = item;
+                tail = (tail + 1) % elements.length;
+                count++;
+                notEmpty.signal();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public T take() throws InterruptedException {
+            lock.lock();
+            try {
+                while (count == 0 && !closed) {
+                    notEmpty.await();
+                }
+                if (count == 0) {
+                    return null;
+                }
+                T item = (T) elements[head];
+                elements[head] = null;
+                head = (head + 1) % elements.length;
+                count--;
+                notFull.signal();
+                return item;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public void close() {
+            lock.lock();
+            try {
+                closed = true;
+                notEmpty.signalAll();
+                notFull.signalAll();
+            } finally {
+                lock.unlock();
             }
         }
     }
 
-    private static void printCollectorResult(DataCollectorResult result) {
-        System.out.println("=== DataCollector ===");
-        System.out.println("Всего попыток добавить элементов: " + result.totalProduced);
-        System.out.println("Успешно обработано уникальных: " + result.processedCount);
-        System.out.println("Сохранено в списке: " + result.storedItemsCount);
-        System.out.println("Уникальных ключей в наборе: " + result.uniqueKeysCount);
-        System.out.println("Проверка processedCount == storedItemsCount: " + (result.processedCount == result.storedItemsCount));
-        System.out.println();
-    }
+    // Базовый буфер для сравнения производительности через synchronized/wait/notifyAll.
+    private static final class SynchronizedBoundedBuffer<T> implements BoundedBuffer<T> {
+        private final Object[] elements;
+        private int head = 0;
+        private int tail = 0;
+        private int count = 0;
+        private boolean closed = false;
 
-    private static void printTransferResults(TransferRun unsafeRun, TransferRun safeRun) {
-        System.out.println("=== Нагрузочный тест переводов ===");
-        printRun(unsafeRun);
-        printRun(safeRun);
-
-        double unsafeMs = unsafeRun.elapsedNs / 1_000_000.0;
-        double safeMs = safeRun.elapsedNs / 1_000_000.0;
-        double ratio = safeMs / unsafeMs;
-        System.out.printf("Замедление безопасной версии относительно unsafe: %.2fx%n", ratio);
-    }
-
-    private static void printRun(TransferRun run) {
-        System.out.println("[" + run.label + "]");
-        System.out.printf("Время: %.3f мс%n", run.elapsedNs / 1_000_000.0);
-        System.out.println("Ожидаемая сумма по всем счетам: " + run.expectedTotal);
-        System.out.println("Фактическая сумма по всем счетам: " + run.actualTotal);
-        System.out.println("Минимальный баланс после теста: " + run.minBalance);
-        System.out.println("Корректность суммы: " + (run.expectedTotal == run.actualTotal));
-        System.out.println();
-    }
-
-    private record Item(String key, int payload) {
-    }
-
-    // Потокобезопасный сборщик: synchronized + wait/notifyAll.
-    private static final class DataCollector {
-        private final List<Item> items = new ArrayList<>();
-        private final Set<String> processedKeys = new HashSet<>();
-        private int readCursor = 0;
-        private int processedCount = 0;
-        private boolean producersFinished = false;
-
-        public synchronized void collectItem(Item item) {
-            if (isAlreadyProcessed(item.key)) {
-                return;
-            }
-            items.add(item);
-            processedKeys.add(item.key);
-            incrementProcessed();
-            // Для поступления одного нового элемента достаточно разбудить один ожидающий поток.
-            notify();
+        private SynchronizedBoundedBuffer(int capacity) {
+            this.elements = new Object[capacity];
         }
 
-        public synchronized void incrementProcessed() {
-            processedCount++;
-        }
-
-        public synchronized boolean isAlreadyProcessed(String key) {
-            return processedKeys.contains(key);
-        }
-
-        public synchronized Item waitForNextItem() throws InterruptedException {
-            while (readCursor >= items.size() && !producersFinished) {
+        @Override
+        public synchronized void put(T item) throws InterruptedException {
+            while (count == elements.length && !closed) {
                 wait();
             }
-            if (readCursor < items.size()) {
-                Item next = items.get(readCursor);
-                readCursor++;
-                return next;
+            if (closed) {
+                throw new IllegalStateException("Буфер закрыт");
             }
-            return null;
-        }
-
-        public synchronized void markProducersFinished() {
-            producersFinished = true;
-            // При завершении продюсеров будим всех, чтобы никто не остался в wait().
+            elements[tail] = item;
+            tail = (tail + 1) % elements.length;
+            count++;
             notifyAll();
         }
 
-        public synchronized int getProcessedCount() {
-            return processedCount;
+        @Override
+        @SuppressWarnings("unchecked")
+        public synchronized T take() throws InterruptedException {
+            while (count == 0 && !closed) {
+                wait();
+            }
+            if (count == 0) {
+                return null;
+            }
+            T item = (T) elements[head];
+            elements[head] = null;
+            head = (head + 1) % elements.length;
+            count--;
+            notifyAll();
+            return item;
         }
 
-        public synchronized int getStoredItemsCount() {
-            return items.size();
-        }
-
-        public synchronized int getUniqueKeysCount() {
-            return processedKeys.size();
-        }
-    }
-
-    private static final class BankAccount {
-        private final int id;
-        private long balance;
-
-        private BankAccount(int id, long balance) {
-            this.id = id;
-            this.balance = balance;
-        }
-
-        private synchronized long getBalanceSafely() {
-            return balance;
+        @Override
+        public synchronized void close() {
+            closed = true;
+            notifyAll();
         }
     }
 
-    private record DataCollectorResult(int totalProduced, int processedCount, int storedItemsCount, int uniqueKeysCount) {
-    }
-
-    private record TransferRun(String label, long elapsedNs, long expectedTotal, long actualTotal, long minBalance) {
+    private record BenchmarkResult(
+        String label,
+        long elapsedNs,
+        long totalProduced,
+        long producedSum,
+        long consumedCount,
+        long consumedSum
+    ) {
     }
 }
