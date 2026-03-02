@@ -1,0 +1,31 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'ru.utmn.ermakov'
+version = '0.0.1-SNAPSHOT'
+description = 'multithread2'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
+}
+
+application {
+    mainClass = 'ru.utmn.ermakov.multithread2.Multithread2Application'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
