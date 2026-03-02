@@ -1,234 +1,165 @@
 package ru.utmn.ermakov.multithread2;
 
-import java.time.Instant;
-import java.util.ArrayList;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.LocalTime;
 import java.util.List;
-import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Multithread2Application {
+    private static final int PRODUCERS = 3;
+    private static final int CONSUMERS = 4;
+    private static final int TASKS_PER_PRODUCER = 8;
+    private static final int QUEUE_CAPACITY = 20;
+
+    private static final UrlTask POISON = new UrlTask(-1, "POISON");
+    private static final Pattern TITLE_PATTERN = Pattern.compile("<title>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+
+    private static final List<String> URL_POOL = List.of(
+        "https://example.com",
+        "https://httpbin.org/html",
+        "https://www.iana.org/domains/reserved",
+        "https://www.wikipedia.org",
+        "https://www.openai.com"
+    );
+
     public static void main(String[] args) throws InterruptedException {
-        System.out.println("=== Лабораторная: многопоточная система событий и кэширования ===");
+        System.out.println("=== Producer/Consumer сервер задач на BlockingQueue ===");
 
-        EventProcessingSystem system = new EventProcessingSystem(4, 5_000);
+        BlockingQueue<UrlTask> queue = new LinkedBlockingQueue<>(QUEUE_CAPACITY);
+        Queue<TaskResult> results = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+        AtomicInteger taskId = new AtomicInteger(1);
+        CountDownLatch producersDone = new CountDownLatch(PRODUCERS);
+
+        HttpClient client = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
+
+        for (int i = 0; i < CONSUMERS; i++) {
+            Thread consumer = new Thread(() -> consumeLoop(queue, results, client), "consumer-" + (i + 1));
+            consumer.start();
+        }
+
+        for (int i = 0; i < PRODUCERS; i++) {
+            Thread producer = new Thread(() -> {
+                try {
+                    for (int n = 0; n < TASKS_PER_PRODUCER; n++) {
+                        int id = taskId.getAndIncrement();
+                        String url = URL_POOL.get(ThreadLocalRandom.current().nextInt(URL_POOL.size()));
+                        UrlTask task = new UrlTask(id, url);
+                        queue.put(task);
+                        log("produced task=" + id + " url=" + url);
+                        Thread.sleep(ThreadLocalRandom.current().nextInt(30, 90));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    producersDone.countDown();
+                }
+            }, "producer-" + (i + 1));
+            producer.start();
+        }
+
+        producersDone.await();
+
+        for (int i = 0; i < CONSUMERS; i++) {
+            queue.put(POISON);
+        }
+
+        // Даём потребителям завершить обработку.
+        Thread.sleep(3000);
+
+        printSummary(results);
+    }
+
+    private static void consumeLoop(BlockingQueue<UrlTask> queue, Queue<TaskResult> results, HttpClient client) {
         try {
-            system.start();
-
-            // Имитируем входной поток событий пользователей.
-            List<String> users = List.of("u-101", "u-102", "u-103", "u-104", "u-105", "u-106");
-            for (int i = 0; i < 120; i++) {
-                String userId = users.get(ThreadLocalRandom.current().nextInt(users.size()));
-                String type = switch (ThreadLocalRandom.current().nextInt(4)) {
-                    case 0 -> "LOGIN";
-                    case 1 -> "CLICK";
-                    case 2 -> "VIEW";
-                    default -> "PURCHASE";
-                };
-                system.publish(new UserEvent("ev-" + i, userId, type, Instant.now().toEpochMilli()));
-                Thread.sleep(ThreadLocalRandom.current().nextInt(8, 20));
-            }
-
-            // Даём времени обработчикам завершить очередь.
-            Thread.sleep(1800);
-            system.printSummary();
-        } finally {
-            system.stop();
-        }
-    }
-
-    static final class EventProcessingSystem {
-        private static final UserEvent POISON = new UserEvent("POISON", "-", "STOP", -1);
-
-        private final BlockingQueue<UserEvent> queue = new LinkedBlockingQueue<>();
-        private final Map<String, UserState> cache = new ConcurrentHashMap<>();
-        private final CopyOnWriteArrayList<EventListener> listeners = new CopyOnWriteArrayList<>();
-
-        private final ExecutorService consumers;
-        private final ScheduledExecutorService maintenance;
-        private final int consumersCount;
-        private final long ttlMillis;
-
-        private final AtomicInteger processedCount = new AtomicInteger(0);
-        private final AtomicBoolean started = new AtomicBoolean(false);
-
-        EventProcessingSystem(int consumersCount, long ttlMillis) {
-            this.consumersCount = consumersCount;
-            this.ttlMillis = ttlMillis;
-            this.consumers = Executors.newFixedThreadPool(consumersCount, new NamedThreadFactory("event-consumer-"));
-            this.maintenance = Executors.newSingleThreadScheduledExecutor(new NamedThreadFactory("event-maintenance-"));
-
-            // Подписчики на события: лог + счётчик типов.
-            EventTypeCounter counter = new EventTypeCounter();
-            this.listeners.add(new LoggingListener());
-            this.listeners.add(counter);
-            this.listeners.add((event, state) -> {
-                if ("PURCHASE".equals(event.type())) {
-                    state.purchaseCount.incrementAndGet();
+            while (true) {
+                UrlTask task = queue.take();
+                if (task == POISON) {
+                    log("stop signal received");
+                    return;
                 }
-            });
-        }
 
-        void start() {
-            if (!started.compareAndSet(false, true)) {
-                return;
+                long start = System.nanoTime();
+                TaskResult result = process(task, client, start);
+                results.add(result);
+                log("processed task=" + task.id + " status=" + result.statusCode + " title=" + result.title);
             }
-
-            for (int i = 0; i < consumersCount; i++) {
-                consumers.submit(this::consumeLoop);
-            }
-
-            // Периодическая очистка кэша по TTL.
-            maintenance.scheduleAtFixedRate(this::cleanupExpired, 1, 1, TimeUnit.SECONDS);
-        }
-
-        void publish(UserEvent event) {
-            if (!started.get()) {
-                throw new IllegalStateException("System not started");
-            }
-            queue.offer(event);
-        }
-
-        void stop() {
-            if (!started.compareAndSet(true, false)) {
-                return;
-            }
-
-            for (int i = 0; i < consumersCount; i++) {
-                queue.offer(POISON);
-            }
-
-            shutdown(consumers, "consumers");
-            shutdown(maintenance, "maintenance");
-        }
-
-        void printSummary() {
-            System.out.println("\nСводка:");
-            System.out.println("- обработано событий: " + processedCount.get());
-            System.out.println("- элементов в кэше: " + cache.size());
-
-            int totalPurchases = cache.values().stream().mapToInt(s -> s.purchaseCount.get()).sum();
-            int totalEventsInCache = cache.values().stream().mapToInt(s -> s.totalEvents.get()).sum();
-            System.out.println("- суммарно PURCHASE в кэше: " + totalPurchases);
-            System.out.println("- суммарно событий в кэше: " + totalEventsInCache);
-
-            cache.entrySet().stream().limit(5).forEach(entry -> {
-                UserState s = entry.getValue();
-                System.out.println("  user=" + entry.getKey()
-                    + " events=" + s.totalEvents.get()
-                    + " purchases=" + s.purchaseCount.get()
-                    + " lastType=" + s.lastEventType);
-            });
-        }
-
-        private void consumeLoop() {
-            try {
-                while (true) {
-                    UserEvent event = queue.take();
-                    if (event == POISON) {
-                        return;
-                    }
-
-                    UserState state = cache.computeIfAbsent(event.userId(), id -> new UserState());
-                    state.totalEvents.incrementAndGet();
-                    state.lastEventType = event.type();
-                    state.lastUpdatedAt = System.currentTimeMillis();
-
-                    for (EventListener listener : listeners) {
-                        listener.onEvent(event, state);
-                    }
-
-                    processedCount.incrementAndGet();
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-
-        private void cleanupExpired() {
-            long now = System.currentTimeMillis();
-            int before = cache.size();
-            cache.entrySet().removeIf(entry -> (now - entry.getValue().lastUpdatedAt) > ttlMillis);
-            int after = cache.size();
-            if (before != after) {
-                System.out.println("[maintenance] cleaned=" + (before - after) + ", cacheSize=" + after);
-            }
-        }
-
-        private static void shutdown(ExecutorService executor, String name) {
-            executor.shutdown();
-            try {
-                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                    executor.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                executor.shutdownNow();
-                Thread.currentThread().interrupt();
-            }
-            System.out.println(name + " shutdown complete");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
-    @FunctionalInterface
-    interface EventListener {
-        void onEvent(UserEvent event, UserState state);
-    }
+    private static TaskResult process(UrlTask task, HttpClient client, long startNs) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(task.url))
+                .GET()
+                .timeout(Duration.ofSeconds(8))
+                .build();
 
-    static final class LoggingListener implements EventListener {
-        @Override
-        public void onEvent(UserEvent event, UserState state) {
-            if (ThreadLocalRandom.current().nextInt(100) < 8) {
-                System.out.printf("[log][%s] user=%s type=%s total=%d%n",
-                    Thread.currentThread().getName(),
-                    event.userId(),
-                    event.type(),
-                    state.totalEvents.get());
-            }
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            long elapsed = (System.nanoTime() - startNs) / 1_000_000;
+            String title = extractTitle(response.body());
+            return new TaskResult(task.id, task.url, response.statusCode(), elapsed, title, "-");
+        } catch (Exception e) {
+            long elapsed = (System.nanoTime() - startNs) / 1_000_000;
+            return new TaskResult(task.id, task.url, -1, elapsed, "n/a", e.getClass().getSimpleName());
         }
     }
 
-    static final class EventTypeCounter implements EventListener {
-        private final Map<String, AtomicInteger> counts = new ConcurrentHashMap<>();
-
-        @Override
-        public void onEvent(UserEvent event, UserState state) {
-            counts.computeIfAbsent(event.type(), t -> new AtomicInteger(0)).incrementAndGet();
+    private static String extractTitle(String html) {
+        if (html == null) {
+            return "no-title";
         }
+        Matcher m = TITLE_PATTERN.matcher(html);
+        if (!m.find()) {
+            return "no-title";
+        }
+        return m.group(1).replaceAll("\\s+", " ").trim();
     }
 
-    static final class UserState {
-        private final AtomicInteger totalEvents = new AtomicInteger(0);
-        private final AtomicInteger purchaseCount = new AtomicInteger(0);
-        private volatile String lastEventType = "-";
-        private volatile long lastUpdatedAt = System.currentTimeMillis();
+    private static void printSummary(Queue<TaskResult> results) {
+        long total = results.size();
+        long success = results.stream().filter(r -> r.statusCode > 0).count();
+        long failed = total - success;
+        double avgMs = results.stream().mapToLong(r -> r.elapsedMs).average().orElse(0);
+
+        System.out.println("\nСводка:");
+        System.out.println("- всего обработано задач: " + total);
+        System.out.println("- успешных: " + success);
+        System.out.println("- с ошибкой: " + failed);
+        System.out.printf("- среднее время обработки: %.2f ms%n", avgMs);
+
+        results.stream().limit(5).forEach(r -> System.out.println(
+            "  task=" + r.taskId +
+            " status=" + r.statusCode +
+            " time=" + r.elapsedMs + "ms" +
+            " title=" + r.title +
+            " err=" + r.error
+        ));
     }
 
-    record UserEvent(String eventId, String userId, String type, long createdAtMs) {
+    private static void log(String message) {
+        System.out.printf("[%s][%s] %s%n", LocalTime.now().withNano(0), Thread.currentThread().getName(), message);
     }
 
-    static final class NamedThreadFactory implements ThreadFactory {
-        private final String prefix;
-        private final AtomicInteger seq = new AtomicInteger(1);
+    private record UrlTask(int id, String url) {
+    }
 
-        NamedThreadFactory(String prefix) {
-            this.prefix = prefix;
-        }
-
-        @Override
-        public Thread newThread(Runnable r) {
-            Thread thread = new Thread(r, prefix + seq.getAndIncrement());
-            thread.setDaemon(false);
-            return thread;
-        }
+    private record TaskResult(int taskId, String url, int statusCode, long elapsedMs, String title, String error) {
     }
 }
