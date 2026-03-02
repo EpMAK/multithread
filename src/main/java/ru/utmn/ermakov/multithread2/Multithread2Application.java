@@ -2,265 +2,275 @@ package ru.utmn.ermakov.multithread2;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class Multithread2Application {
-    private static final int BUFFER_CAPACITY = 128;
-    private static final int PRODUCER_THREADS = 4;
-    private static final int CONSUMER_THREADS = 4;
-    private static final int ITEMS_PER_PRODUCER = 200_000;
-    private static final int POISON_PILL = Integer.MIN_VALUE;
+    private static final int COUNTER_THREADS = 8;
+    private static final int INCREMENTS_PER_THREAD = 300_000;
+    private static final int CACHE_THREADS = 10;
+    private static final int CACHE_CALLS_PER_THREAD = 40_000;
 
     public static void main(String[] args) throws InterruptedException {
-        System.out.println("=== Лабораторная 5: потокобезопасный BoundedBuffer ===\n");
+        System.out.println("=== Лабораторная: volatile + AtomicInteger + AtomicReference ===\n");
 
-        BenchmarkResult lockResult = runScenario(new LockBoundedBuffer<>(BUFFER_CAPACITY), "ReentrantLock + Condition");
-        BenchmarkResult synchronizedResult = runScenario(
-            new SynchronizedBoundedBuffer<>(BUFFER_CAPACITY),
-            "synchronized + wait/notifyAll"
-        );
+        VolatileStopResult volatileResult = runVolatileStopDemo();
+        CounterResult counterResult = runCounterDemo();
+        CacheResult cacheResult = runCacheDemo();
 
-        printResults(lockResult, synchronizedResult);
+        printVolatileResult(volatileResult);
+        printCounterResult(counterResult);
+        printCacheResult(cacheResult);
     }
 
-    private static BenchmarkResult runScenario(BoundedBuffer<Integer> buffer, String label) throws InterruptedException {
-        int totalProduced = PRODUCER_THREADS * ITEMS_PER_PRODUCER;
-        AtomicLong producedSum = new AtomicLong(0);
-        AtomicLong consumedSum = new AtomicLong(0);
-        AtomicLong consumedCount = new AtomicLong(0);
-
-        List<Thread> producers = new ArrayList<>();
-        List<Thread> consumers = new ArrayList<>();
+    private static VolatileStopResult runVolatileStopDemo() throws InterruptedException {
+        VolatileWorker worker = new VolatileWorker();
+        Thread thread = new Thread(worker, "volatile-worker");
 
         long start = System.nanoTime();
+        thread.start();
 
-        for (int i = 0; i < PRODUCER_THREADS; i++) {
-            Thread producer = new Thread(() -> {
-                ThreadLocalRandom random = ThreadLocalRandom.current();
-                try {
-                    for (int n = 0; n < ITEMS_PER_PRODUCER; n++) {
-                        int value = random.nextInt(1, 101);
-                        buffer.put(value);
-                        producedSum.addAndGet(value);
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }, "producer-" + (i + 1));
-            producers.add(producer);
-            producer.start();
-        }
+        Thread.sleep(700);
+        worker.requestStop();
+        thread.join();
 
-        for (int i = 0; i < CONSUMER_THREADS; i++) {
-            Thread consumer = new Thread(() -> {
-                try {
-                    while (true) {
-                        Integer item = buffer.take();
-                        if (item == null || item == POISON_PILL) {
-                            return;
-                        }
-                        consumedSum.addAndGet(item);
-                        consumedCount.incrementAndGet();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }, "consumer-" + (i + 1));
-            consumers.add(consumer);
-            consumer.start();
-        }
+        long elapsedNs = System.nanoTime() - start;
+        return new VolatileStopResult(elapsedNs, worker.getIterations(), !thread.isAlive());
+    }
 
-        for (Thread producer : producers) {
-            producer.join();
-        }
+    private static CounterResult runCounterDemo() throws InterruptedException {
+        AtomicCounter atomicCounter = new AtomicCounter();
+        UnsafeCounter unsafeCounter = new UnsafeCounter();
 
-        for (int i = 0; i < CONSUMER_THREADS; i++) {
-            buffer.put(POISON_PILL);
-        }
+        long atomicNs = runCounterLoad(atomicCounter::increment);
+        long unsafeNs = runCounterLoad(unsafeCounter::increment);
 
-        for (Thread consumer : consumers) {
-            consumer.join();
-        }
-
-        buffer.close();
-        long elapsed = System.nanoTime() - start;
-
-        return new BenchmarkResult(
-            label,
-            elapsed,
-            totalProduced,
-            producedSum.get(),
-            consumedCount.get(),
-            consumedSum.get()
+        int expected = COUNTER_THREADS * INCREMENTS_PER_THREAD;
+        return new CounterResult(
+            expected,
+            atomicCounter.get(),
+            unsafeCounter.get(),
+            atomicNs,
+            unsafeNs
         );
     }
 
-    private static void printResults(BenchmarkResult lockResult, BenchmarkResult synchronizedResult) {
-        printOne(lockResult);
-        printOne(synchronizedResult);
+    private static long runCounterLoad(Runnable incrementAction) throws InterruptedException {
+        List<Thread> threads = new ArrayList<>();
+        long start = System.nanoTime();
 
-        double lockMs = lockResult.elapsedNs / 1_000_000.0;
-        double syncMs = synchronizedResult.elapsedNs / 1_000_000.0;
-
-        System.out.println("=== Сравнение производительности ===");
-        System.out.printf("ReentrantLock + Condition: %.3f мс%n", lockMs);
-        System.out.printf("synchronized + wait/notifyAll: %.3f мс%n", syncMs);
-        if (lockMs < syncMs) {
-            System.out.printf("ReentrantLock быстрее примерно в %.2f раза.%n", syncMs / lockMs);
-        } else {
-            System.out.printf("synchronized быстрее примерно в %.2f раза.%n", lockMs / syncMs);
+        for (int i = 0; i < COUNTER_THREADS; i++) {
+            Thread thread = new Thread(() -> {
+                for (int j = 0; j < INCREMENTS_PER_THREAD; j++) {
+                    incrementAction.run();
+                }
+            }, "counter-thread-" + (i + 1));
+            threads.add(thread);
+            thread.start();
         }
+
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        return System.nanoTime() - start;
     }
 
-    private static void printOne(BenchmarkResult result) {
-        System.out.println("[" + result.label + "]");
-        System.out.printf("Время: %.3f мс%n", result.elapsedNs / 1_000_000.0);
-        System.out.println("Запланировано элементов: " + result.totalProduced);
-        System.out.println("Потреблено элементов: " + result.consumedCount);
-        System.out.println("Сумма произведённых значений: " + result.producedSum);
-        System.out.println("Сумма потреблённых значений: " + result.consumedSum);
-        System.out.println("Корректность количества: " + (result.totalProduced == result.consumedCount));
-        System.out.println("Корректность суммы: " + (result.producedSum == result.consumedSum));
+    private static CacheResult runCacheDemo() throws InterruptedException {
+        AtomicSingletonCache atomicCache = new AtomicSingletonCache();
+        UnsafeSingletonCache unsafeCache = new UnsafeSingletonCache();
+
+        CountDownLatch startGate = new CountDownLatch(1);
+        List<Thread> threads = new ArrayList<>();
+        AtomicLong atomicHashAccumulator = new AtomicLong(0);
+        AtomicLong unsafeHashAccumulator = new AtomicLong(0);
+
+        long start = System.nanoTime();
+        for (int i = 0; i < CACHE_THREADS; i++) {
+            Thread thread = new Thread(() -> {
+                try {
+                    startGate.await();
+                    ThreadLocalRandom random = ThreadLocalRandom.current();
+                    for (int j = 0; j < CACHE_CALLS_PER_THREAD; j++) {
+                        String atomicValue = atomicCache.getOrCreate(() -> "CACHE-" + random.nextInt(1_000_000));
+                        String unsafeValue = unsafeCache.getOrCreate(() -> "CACHE-" + random.nextInt(1_000_000));
+                        atomicHashAccumulator.addAndGet(atomicValue.hashCode());
+                        unsafeHashAccumulator.addAndGet(unsafeValue.hashCode());
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "cache-thread-" + (i + 1));
+            threads.add(thread);
+            thread.start();
+        }
+
+        startGate.countDown();
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        long elapsedNs = System.nanoTime() - start;
+
+        return new CacheResult(
+            atomicCache.getCurrentValue(),
+            unsafeCache.getCurrentValue(),
+            atomicCache.getCreateAttempts(),
+            unsafeCache.getCreateAttempts(),
+            elapsedNs,
+            atomicHashAccumulator.get(),
+            unsafeHashAccumulator.get()
+        );
+    }
+
+    private static void printVolatileResult(VolatileStopResult result) {
+        System.out.println("=== 1) Остановка потока через volatile ===");
+        System.out.printf("Время работы потока до остановки: %.3f мс%n", result.elapsedNs / 1_000_000.0);
+        System.out.println("Итераций выполнено: " + result.iterations);
+        System.out.println("Поток завершился корректно: " + result.stopped);
         System.out.println();
     }
 
-    private interface BoundedBuffer<T> {
-        void put(T item) throws InterruptedException;
-
-        T take() throws InterruptedException;
-
-        void close();
+    private static void printCounterResult(CounterResult result) {
+        System.out.println("=== 2) Потокобезопасный счетчик через AtomicInteger ===");
+        System.out.println("Ожидаемое значение: " + result.expected);
+        System.out.println("AtomicInteger значение: " + result.atomicValue);
+        System.out.println("Unsafe int значение: " + result.unsafeValue);
+        System.out.println("Atomic корректен: " + (result.atomicValue == result.expected));
+        System.out.println("Unsafe корректен: " + (result.unsafeValue == result.expected));
+        System.out.printf("Время AtomicInteger: %.3f мс%n", result.atomicElapsedNs / 1_000_000.0);
+        System.out.printf("Время Unsafe int: %.3f мс%n", result.unsafeElapsedNs / 1_000_000.0);
+        System.out.println();
     }
 
-    // Потокобезопасный буфер на основе ReentrantLock и двух Condition.
-    private static final class LockBoundedBuffer<T> implements BoundedBuffer<T> {
-        private final Object[] elements;
-        private final ReentrantLock lock = new ReentrantLock();
-        private final Condition notFull = lock.newCondition();
-        private final Condition notEmpty = lock.newCondition();
-        private int head = 0;
-        private int tail = 0;
-        private int count = 0;
-        private boolean closed = false;
+    private static void printCacheResult(CacheResult result) {
+        System.out.println("=== 3) Singleton-кэш через AtomicReference ===");
+        System.out.println("Atomic cache значение: " + result.atomicValue);
+        System.out.println("Unsafe cache значение: " + result.unsafeValue);
+        System.out.println("Atomic попыток инициализации: " + result.atomicCreateAttempts);
+        System.out.println("Unsafe попыток инициализации: " + result.unsafeCreateAttempts);
+        System.out.println("Atomic hash accumulator: " + result.atomicHashAccumulator);
+        System.out.println("Unsafe hash accumulator: " + result.unsafeHashAccumulator);
+        System.out.printf("Время нагрузки кэша: %.3f мс%n", result.elapsedNs / 1_000_000.0);
+        System.out.println("Atomic хранит singleton корректно: " + (result.atomicCreateAttempts == 1));
+        System.out.println("Unsafe может переинициализироваться: " + (result.unsafeCreateAttempts > 1));
+        System.out.println();
+    }
 
-        private LockBoundedBuffer(int capacity) {
-            this.elements = new Object[capacity];
-        }
+    private static final class VolatileWorker implements Runnable {
+        private volatile boolean shouldStop = false;
+        private long iterations = 0;
 
         @Override
-        public void put(T item) throws InterruptedException {
-            lock.lock();
-            try {
-                while (count == elements.length && !closed) {
-                    notFull.await();
-                }
-                if (closed) {
-                    throw new IllegalStateException("Буфер закрыт");
-                }
-                elements[tail] = item;
-                tail = (tail + 1) % elements.length;
-                count++;
-                notEmpty.signal();
-            } finally {
-                lock.unlock();
+        public void run() {
+            while (!shouldStop) {
+                iterations++;
             }
         }
 
-        @Override
-        @SuppressWarnings("unchecked")
-        public T take() throws InterruptedException {
-            lock.lock();
-            try {
-                while (count == 0 && !closed) {
-                    notEmpty.await();
-                }
-                if (count == 0) {
-                    return null;
-                }
-                T item = (T) elements[head];
-                elements[head] = null;
-                head = (head + 1) % elements.length;
-                count--;
-                notFull.signal();
-                return item;
-            } finally {
-                lock.unlock();
-            }
+        void requestStop() {
+            shouldStop = true;
         }
 
-        @Override
-        public void close() {
-            lock.lock();
-            try {
-                closed = true;
-                notEmpty.signalAll();
-                notFull.signalAll();
-            } finally {
-                lock.unlock();
-            }
+        long getIterations() {
+            return iterations;
         }
     }
 
-    // Базовый буфер для сравнения производительности через synchronized/wait/notifyAll.
-    private static final class SynchronizedBoundedBuffer<T> implements BoundedBuffer<T> {
-        private final Object[] elements;
-        private int head = 0;
-        private int tail = 0;
-        private int count = 0;
-        private boolean closed = false;
+    private static final class AtomicCounter {
+        private final AtomicInteger value = new AtomicInteger(0);
 
-        private SynchronizedBoundedBuffer(int capacity) {
-            this.elements = new Object[capacity];
+        void increment() {
+            value.incrementAndGet();
         }
 
-        @Override
-        public synchronized void put(T item) throws InterruptedException {
-            while (count == elements.length && !closed) {
-                wait();
-            }
-            if (closed) {
-                throw new IllegalStateException("Буфер закрыт");
-            }
-            elements[tail] = item;
-            tail = (tail + 1) % elements.length;
-            count++;
-            notifyAll();
-        }
-
-        @Override
-        @SuppressWarnings("unchecked")
-        public synchronized T take() throws InterruptedException {
-            while (count == 0 && !closed) {
-                wait();
-            }
-            if (count == 0) {
-                return null;
-            }
-            T item = (T) elements[head];
-            elements[head] = null;
-            head = (head + 1) % elements.length;
-            count--;
-            notifyAll();
-            return item;
-        }
-
-        @Override
-        public synchronized void close() {
-            closed = true;
-            notifyAll();
+        int get() {
+            return value.get();
         }
     }
 
-    private record BenchmarkResult(
-        String label,
+    // Специально небезопасная реализация для демонстрации race condition.
+    private static final class UnsafeCounter {
+        private int value = 0;
+
+        void increment() {
+            value++;
+        }
+
+        int get() {
+            return value;
+        }
+    }
+
+    private static final class AtomicSingletonCache {
+        private final AtomicReference<String> ref = new AtomicReference<>(null);
+        private final AtomicInteger createAttempts = new AtomicInteger(0);
+
+        String getOrCreate(ValueSupplier supplier) {
+            String current = ref.get();
+            if (current != null) {
+                return current;
+            }
+
+            String newValue = supplier.get();
+            if (ref.compareAndSet(null, newValue)) {
+                createAttempts.incrementAndGet();
+                return newValue;
+            }
+            return ref.get();
+        }
+
+        String getCurrentValue() {
+            return ref.get();
+        }
+
+        int getCreateAttempts() {
+            return createAttempts.get();
+        }
+    }
+
+    // Небезопасный кэш без синхронизации для контрпримера.
+    private static final class UnsafeSingletonCache {
+        private String value;
+        private int createAttempts = 0;
+
+        String getOrCreate(ValueSupplier supplier) {
+            if (value == null) {
+                value = supplier.get();
+                createAttempts++;
+            }
+            return value;
+        }
+
+        String getCurrentValue() {
+            return value;
+        }
+
+        int getCreateAttempts() {
+            return createAttempts;
+        }
+    }
+
+    @FunctionalInterface
+    private interface ValueSupplier {
+        String get();
+    }
+
+    private record VolatileStopResult(long elapsedNs, long iterations, boolean stopped) {
+    }
+
+    private record CounterResult(int expected, int atomicValue, int unsafeValue, long atomicElapsedNs, long unsafeElapsedNs) {
+    }
+
+    private record CacheResult(
+        String atomicValue,
+        String unsafeValue,
+        int atomicCreateAttempts,
+        int unsafeCreateAttempts,
         long elapsedNs,
-        long totalProduced,
-        long producedSum,
-        long consumedCount,
-        long consumedSum
+        long atomicHashAccumulator,
+        long unsafeHashAccumulator
     ) {
     }
 }
