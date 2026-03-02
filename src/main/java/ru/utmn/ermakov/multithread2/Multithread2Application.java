@@ -1,136 +1,124 @@
 package ru.utmn.ermakov.multithread2;
 
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Random;
+import java.util.function.ToLongFunction;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public class Multithread2Application {
-    private static final Object lock = new Object();
+    private static final int SIZE = 1_000_000;
+    private static final int WARMUP_ITERATIONS = 3;
+    private static final int MEASURE_ITERATIONS = 8;
+    private static final long SEED = 20260302L;
 
-    public static void main(String[] args) throws InterruptedException {
-        System.out.println("=== Демонстрация состояний потоков ===\n");
-        CountDownLatch thread2EnteredMonitor = new CountDownLatch(1);
+    public static void main(String[] args) {
+        System.out.println("=== Лабораторная: stream() vs parallelStream() ===");
+        System.out.println("Размер списка: " + SIZE);
+        System.out.println("Доступно процессоров: " + Runtime.getRuntime().availableProcessors());
+        System.out.println();
 
-        // Поток 1 демонстрирует TIMED_WAITING через sleep().
-        Thread thread1 = new Thread(() -> {
-            try {
-                runCpuWork(350);
-                Thread.sleep(1200);
-                runCpuWork(250);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }, "Thread-1");
+        List<Integer> numbers = generateRandomNumbers(SIZE, SEED);
+        System.out.println("Список создан. Первые 10 чисел: " + numbers.subList(0, 10));
+        System.out.println();
 
-        // Поток 2 демонстрирует WAITING через wait().
-        Thread thread2 = new Thread(() -> {
-            synchronized (lock) {
-                try {
-                    thread2EnteredMonitor.countDown();
-                    lock.wait();
-                    runCpuWork(300);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        }, "Thread-2");
+        ToLongFunction<List<Integer>> sequentialOp = list -> list.stream()
+            .filter(value -> value % 2 == 0)
+            .mapToLong(value -> (long) value * 2)
+            .sum();
 
-        // Поток 3 демонстрирует BLOCKED, пока другой поток держит тот же монитор lock.
-        Thread thread3 = new Thread(() -> {
-            synchronized (lock) {
-                runCpuWork(300);
-            }
-        }, "Thread-3");
+        ToLongFunction<List<Integer>> parallelOp = list -> list.parallelStream()
+            .filter(value -> value % 2 == 0)
+            .mapToLong(value -> (long) value * 2)
+            .sum();
 
-        Thread[] workers = {thread1, thread2, thread3};
-        Map<String, Thread.State> lastStates = new LinkedHashMap<>();
-        AtomicBoolean observerEnabled = new AtomicBoolean(true);
-
-        // Наблюдатель печатает состояние только при изменении.
-        Thread observer = new Thread(() -> observeStateChanges(workers, lastStates, observerEnabled), "State-Observer");
-        observer.start();
-
-        // NEW фиксируется до старта.
-        printChangedState(thread1, lastStates);
-        printChangedState(thread2, lastStates);
-        printChangedState(thread3, lastStates);
-
-        thread1.start();
-        thread2.start();
-        thread2EnteredMonitor.await();
-        waitForState(thread2, Thread.State.WAITING, 2500);
-        System.out.printf("%s -> %s (подтверждено в main)%n", thread2.getName(), Thread.State.WAITING);
-
-        // Держим lock в main, чтобы Thread-3 вошел в BLOCKED.
-        synchronized (lock) {
-            thread3.start();
-            waitForState(thread3, Thread.State.BLOCKED, 2500);
-            System.out.printf("%s -> %s (подтверждено в main)%n", thread3.getName(), Thread.State.BLOCKED);
+        // Прогрев JIT перед измерениями.
+        for (int i = 0; i < WARMUP_ITERATIONS; i++) {
+            sequentialOp.applyAsLong(numbers);
+            parallelOp.applyAsLong(numbers);
         }
 
-        // Освобождаем Thread-2 из WAITING.
-        synchronized (lock) {
-            lock.notify();
+        BenchmarkResult sequential = measure("stream()", numbers, sequentialOp, MEASURE_ITERATIONS);
+        BenchmarkResult parallel = measure("parallelStream()", numbers, parallelOp, MEASURE_ITERATIONS);
+
+        if (sequential.sum != parallel.sum) {
+            throw new IllegalStateException("Суммы не совпали: stream=" + sequential.sum + ", parallel=" + parallel.sum);
         }
 
-        // Ждем завершение всех рабочих потоков.
-        thread1.join();
-        thread2.join();
-        thread3.join();
-
-        // Финально фиксируем TERMINATED.
-        printChangedState(thread1, lastStates);
-        printChangedState(thread2, lastStates);
-        printChangedState(thread3, lastStates);
-
-        observerEnabled.set(false);
-        observer.join();
-        System.out.println("\n=== Демонстрация завершена ===");
+        printResult(sequential);
+        printResult(parallel);
+        printComparison(sequential, parallel);
     }
 
-    private static void observeStateChanges(Thread[] threads, Map<String, Thread.State> lastStates, AtomicBoolean enabled) {
-        while (enabled.get()) {
-            for (Thread thread : threads) {
-                printChangedState(thread, lastStates);
-            }
-            sleepQuietly(60);
-        }
+    private static List<Integer> generateRandomNumbers(int size, long seed) {
+        Random random = new Random(seed);
+        return IntStream.range(0, size)
+            .map(index -> random.nextInt(1_000_000))
+            .boxed()
+            .collect(Collectors.toList());
     }
 
-    private static synchronized void printChangedState(Thread thread, Map<String, Thread.State> lastStates) {
-        Thread.State current = thread.getState();
-        Thread.State previous = lastStates.get(thread.getName());
-        if (previous != current) {
-            System.out.printf("%s -> %s%n", thread.getName(), current);
-            lastStates.put(thread.getName(), current);
+    private static BenchmarkResult measure(
+        String label,
+        List<Integer> numbers,
+        ToLongFunction<List<Integer>> operation,
+        int iterations
+    ) {
+        List<Long> durationsNs = new ArrayList<>(iterations);
+        long result = 0L;
+
+        for (int i = 1; i <= iterations; i++) {
+            long start = System.nanoTime();
+            result = operation.applyAsLong(numbers);
+            long end = System.nanoTime();
+            long elapsed = end - start;
+            durationsNs.add(elapsed);
+            System.out.printf("%s | итерация %d: %.3f мс%n", label, i, nanosToMillis(elapsed));
         }
+        System.out.println();
+
+        return new BenchmarkResult(label, result, durationsNs);
     }
 
-    private static void waitForState(Thread thread, Thread.State expectedState, long timeoutMs) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            if (thread.getState() == expectedState) {
-                return;
-            }
-            Thread.sleep(15);
-        }
-        throw new IllegalStateException(
-            "Поток " + thread.getName() + " не перешел в состояние " + expectedState + " за " + timeoutMs + " мс");
+    private static void printResult(BenchmarkResult result) {
+        long minNs = result.durationsNs.stream().min(Comparator.naturalOrder()).orElseThrow();
+        long maxNs = result.durationsNs.stream().max(Comparator.naturalOrder()).orElseThrow();
+        double avgNs = result.durationsNs.stream().mapToLong(Long::longValue).average().orElseThrow();
+
+        System.out.println("[" + result.label + "]");
+        System.out.println("Сумма после фильтрации и преобразования: " + result.sum);
+        System.out.printf("Минимум: %.3f мс%n", nanosToMillis(minNs));
+        System.out.printf("Среднее: %.3f мс%n", nanosToMillis(avgNs));
+        System.out.printf("Максимум: %.3f мс%n", nanosToMillis(maxNs));
+        System.out.println();
     }
 
-    private static void runCpuWork(long durationMs) {
-        long end = System.nanoTime() + durationMs * 1_000_000L;
-        while (System.nanoTime() < end) {
-            Math.sqrt(12345.678);
+    private static void printComparison(BenchmarkResult sequential, BenchmarkResult parallel) {
+        double sequentialAvgNs = sequential.durationsNs.stream().mapToLong(Long::longValue).average().orElseThrow();
+        double parallelAvgNs = parallel.durationsNs.stream().mapToLong(Long::longValue).average().orElseThrow();
+        double ratio = sequentialAvgNs / parallelAvgNs;
+
+        System.out.println("=== Сравнение ===");
+        System.out.printf("Среднее stream(): %.3f мс%n", nanosToMillis(sequentialAvgNs));
+        System.out.printf("Среднее parallelStream(): %.3f мс%n", nanosToMillis(parallelAvgNs));
+        if (ratio > 1.0) {
+            System.out.printf("parallelStream() быстрее примерно в %.2f раза.%n", ratio);
+        } else {
+            System.out.printf("stream() быстрее примерно в %.2f раза.%n", 1.0 / ratio);
         }
     }
 
-    private static void sleepQuietly(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+    private static double nanosToMillis(long nanos) {
+        return nanos / 1_000_000.0;
+    }
+
+    private static double nanosToMillis(double nanos) {
+        return nanos / 1_000_000.0;
+    }
+
+    private record BenchmarkResult(String label, long sum, List<Long> durationsNs) {
     }
 }
