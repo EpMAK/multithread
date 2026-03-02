@@ -1,165 +1,258 @@
 package ru.utmn.ermakov.multithread2;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Queue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.StructuredTaskScope;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class Multithread2Application {
-    private static final int PRODUCERS = 3;
-    private static final int CONSUMERS = 4;
-    private static final int TASKS_PER_PRODUCER = 8;
-    private static final int QUEUE_CAPACITY = 20;
-
-    private static final UrlTask POISON = new UrlTask(-1, "POISON");
-    private static final Pattern TITLE_PATTERN = Pattern.compile("<title>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-
-    private static final List<String> URL_POOL = List.of(
-        "https://example.com",
-        "https://httpbin.org/html",
-        "https://www.iana.org/domains/reserved",
-        "https://www.wikipedia.org",
-        "https://www.openai.com"
-    );
+    private static final List<Integer> TASK_COUNTS = List.of(2_000, 10_000);
+    private static final int SAMPLE_THREAD_LOGS = 24;
+    private static final int PLATFORM_BATCH_SIZE = 300;
 
     public static void main(String[] args) throws InterruptedException {
-        System.out.println("=== Producer/Consumer сервер задач на BlockingQueue ===");
+        System.out.println("=== Лабораторная: Virtual Threads vs Platform Threads ===");
+        System.out.println("Java version: " + System.getProperty("java.version"));
+        System.out.println();
 
-        BlockingQueue<UrlTask> queue = new LinkedBlockingQueue<>(QUEUE_CAPACITY);
-        Queue<TaskResult> results = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        for (int taskCount : TASK_COUNTS) {
+            System.out.println("--- Нагрузка: " + taskCount + " задач ---");
 
-        AtomicInteger taskId = new AtomicInteger(1);
-        CountDownLatch producersDone = new CountDownLatch(PRODUCERS);
+            RunMetrics virtualMetrics = runVirtualWithStructuredScope(taskCount);
+            RunMetrics platformMetrics = runPlatformThreads(taskCount);
 
-        HttpClient client = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
-
-        for (int i = 0; i < CONSUMERS; i++) {
-            Thread consumer = new Thread(() -> consumeLoop(queue, results, client), "consumer-" + (i + 1));
-            consumer.start();
+            printMetrics(virtualMetrics, platformMetrics);
+            System.out.println();
         }
 
-        for (int i = 0; i < PRODUCERS; i++) {
-            Thread producer = new Thread(() -> {
-                try {
-                    for (int n = 0; n < TASKS_PER_PRODUCER; n++) {
-                        int id = taskId.getAndIncrement();
-                        String url = URL_POOL.get(ThreadLocalRandom.current().nextInt(URL_POOL.size()));
-                        UrlTask task = new UrlTask(id, url);
-                        queue.put(task);
-                        log("produced task=" + id + " url=" + url);
-                        Thread.sleep(ThreadLocalRandom.current().nextInt(30, 90));
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                } finally {
-                    producersDone.countDown();
-                }
-            }, "producer-" + (i + 1));
-            producer.start();
-        }
-
-        producersDone.await();
-
-        for (int i = 0; i < CONSUMERS; i++) {
-            queue.put(POISON);
-        }
-
-        // Даём потребителям завершить обработку.
-        Thread.sleep(3000);
-
-        printSummary(results);
+        StructuredFailureDemoResult failureResult = runStructuredFailureDemo(1_000, 321);
+        printFailureDemo(failureResult);
     }
 
-    private static void consumeLoop(BlockingQueue<UrlTask> queue, Queue<TaskResult> results, HttpClient client) {
-        try {
-            while (true) {
-                UrlTask task = queue.take();
-                if (task == POISON) {
-                    log("stop signal received");
-                    return;
-                }
+    private static RunMetrics runVirtualWithStructuredScope(int taskCount) throws InterruptedException {
+        AtomicInteger completed = new AtomicInteger(0);
+        AtomicInteger failed = new AtomicInteger(0);
+        AtomicInteger sampleCounter = new AtomicInteger(0);
 
-                long start = System.nanoTime();
-                TaskResult result = process(task, client, start);
-                results.add(result);
-                log("processed task=" + task.id + " status=" + result.statusCode + " title=" + result.title);
+        forceGcQuietly();
+        long memoryBefore = usedMemoryBytes();
+        long started = System.nanoTime();
+
+        try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+            for (int i = 0; i < taskCount; i++) {
+                int taskId = i;
+                scope.fork(() -> {
+                    doIoLikeTask(taskId, "virtual", sampleCounter);
+                    completed.incrementAndGet();
+                    return true;
+                });
             }
+
+            scope.join();
+            scope.throwIfFailed();
+        } catch (ExecutionException e) {
+            failed.incrementAndGet();
+        }
+
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        forceGcQuietly();
+        long memoryAfter = usedMemoryBytes();
+
+        return new RunMetrics(
+            "virtual+StructuredTaskScope",
+            taskCount,
+            completed.get(),
+            failed.get(),
+            elapsedMs,
+            Math.max(0L, memoryAfter - memoryBefore)
+        );
+    }
+
+    private static RunMetrics runPlatformThreads(int taskCount) throws InterruptedException {
+        AtomicInteger completed = new AtomicInteger(0);
+        AtomicInteger failed = new AtomicInteger(0);
+        AtomicInteger sampleCounter = new AtomicInteger(0);
+
+        forceGcQuietly();
+        long memoryBefore = usedMemoryBytes();
+        long started = System.nanoTime();
+
+        // Создаем platform threads через new Thread().start() батчами, чтобы избежать лимитов ОС.
+        for (int offset = 0; offset < taskCount; offset += PLATFORM_BATCH_SIZE) {
+            int end = Math.min(offset + PLATFORM_BATCH_SIZE, taskCount);
+            List<Thread> batch = new ArrayList<>(end - offset);
+
+            for (int taskId = offset; taskId < end; taskId++) {
+                int id = taskId;
+                Thread thread = new Thread(() -> {
+                    try {
+                        doIoLikeTask(id, "platform", sampleCounter);
+                        completed.incrementAndGet();
+                    } catch (Exception e) {
+                        failed.incrementAndGet();
+                    }
+                }, "platform-task-" + id);
+                batch.add(thread);
+                thread.start();
+            }
+
+            for (Thread thread : batch) {
+                thread.join();
+            }
+        }
+
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        forceGcQuietly();
+        long memoryAfter = usedMemoryBytes();
+
+        return new RunMetrics(
+            "platform-newThread",
+            taskCount,
+            completed.get(),
+            failed.get(),
+            elapsedMs,
+            Math.max(0L, memoryAfter - memoryBefore)
+        );
+    }
+
+    private static StructuredFailureDemoResult runStructuredFailureDemo(int taskCount, int failTaskId) throws InterruptedException {
+        AtomicInteger startedTasks = new AtomicInteger(0);
+        AtomicInteger completedTasks = new AtomicInteger(0);
+        AtomicInteger interruptedTasks = new AtomicInteger(0);
+
+        boolean failureCaught = false;
+        String errorMessage = "-";
+
+        try (var scope = new StructuredTaskScope.ShutdownOnFailure()) {
+            for (int i = 0; i < taskCount; i++) {
+                int id = i;
+                scope.fork(() -> {
+                    startedTasks.incrementAndGet();
+                    try {
+                        Thread.sleep(ThreadLocalRandom.current().nextInt(4, 20));
+                        if (id == failTaskId) {
+                            throw new IllegalStateException("Synthetic failure at task=" + id);
+                        }
+                        completedTasks.incrementAndGet();
+                        return id;
+                    } catch (InterruptedException e) {
+                        interruptedTasks.incrementAndGet();
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                });
+            }
+
+            scope.join();
+            scope.throwIfFailed();
+        } catch (ExecutionException e) {
+            failureCaught = true;
+            errorMessage = rootMessage(e);
+        }
+
+        return new StructuredFailureDemoResult(
+            taskCount,
+            startedTasks.get(),
+            completedTasks.get(),
+            interruptedTasks.get(),
+            failureCaught,
+            errorMessage
+        );
+    }
+
+    private static void doIoLikeTask(int taskId, String mode, AtomicInteger sampleCounter) {
+        try {
+            // Имитируем неблокирующую I/O-операцию ожиданием.
+            Thread.sleep(ThreadLocalRandom.current().nextInt(2, 7));
+            Thread.yield();
+
+            // Показываем имена потоков на примере части задач.
+            if (sampleCounter.getAndIncrement() < SAMPLE_THREAD_LOGS) {
+                System.out.printf("[%s][%s] task=%d%n", LocalTime.now().withNano(0), threadDisplayName(), taskId);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted task mode=" + mode + " id=" + taskId);
+        }
+    }
+
+    private static String threadDisplayName() {
+        Thread t = Thread.currentThread();
+        String name = t.getName();
+        if (name == null || name.isBlank()) {
+            return (t.isVirtual() ? "virtual-" : "platform-") + t.threadId();
+        }
+        return name;
+    }
+
+    private static void printMetrics(RunMetrics virtualMetrics, RunMetrics platformMetrics) {
+        System.out.println("Результаты:");
+        printOne(virtualMetrics);
+        printOne(platformMetrics);
+
+        if (virtualMetrics.elapsedMs > 0 && platformMetrics.elapsedMs > 0) {
+            if (virtualMetrics.elapsedMs < platformMetrics.elapsedMs) {
+                System.out.printf("- virtual быстрее примерно в %.2f раза%n", (double) platformMetrics.elapsedMs / virtualMetrics.elapsedMs);
+            } else {
+                System.out.printf("- platform быстрее примерно в %.2f раза%n", (double) virtualMetrics.elapsedMs / platformMetrics.elapsedMs);
+            }
+        }
+    }
+
+    private static void printOne(RunMetrics metrics) {
+        System.out.println("  [" + metrics.mode + "]");
+        System.out.println("  tasks=" + metrics.taskCount
+            + ", completed=" + metrics.completed
+            + ", failed=" + metrics.failed
+            + ", time=" + metrics.elapsedMs + " ms"
+            + ", memoryDelta=" + (metrics.memoryDeltaBytes / 1024) + " KB");
+    }
+
+    private static void printFailureDemo(StructuredFailureDemoResult r) {
+        System.out.println("--- StructuredTaskScope: обработка исключений и отмена ---");
+        System.out.println("tasks=" + r.taskCount
+            + ", started=" + r.started
+            + ", completed=" + r.completed
+            + ", interrupted=" + r.interrupted);
+        System.out.println("failureCaught=" + r.failureCaught + ", error=" + r.errorMessage);
+    }
+
+    private static String rootMessage(Throwable throwable) {
+        Throwable t = throwable;
+        while (t.getCause() != null) {
+            t = t.getCause();
+        }
+        return t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+    }
+
+    private static long usedMemoryBytes() {
+        Runtime rt = Runtime.getRuntime();
+        return rt.totalMemory() - rt.freeMemory();
+    }
+
+    private static void forceGcQuietly() {
+        System.gc();
+        try {
+            Thread.sleep(40);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    private static TaskResult process(UrlTask task, HttpClient client, long startNs) {
-        try {
-            HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(task.url))
-                .GET()
-                .timeout(Duration.ofSeconds(8))
-                .build();
-
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            long elapsed = (System.nanoTime() - startNs) / 1_000_000;
-            String title = extractTitle(response.body());
-            return new TaskResult(task.id, task.url, response.statusCode(), elapsed, title, "-");
-        } catch (Exception e) {
-            long elapsed = (System.nanoTime() - startNs) / 1_000_000;
-            return new TaskResult(task.id, task.url, -1, elapsed, "n/a", e.getClass().getSimpleName());
-        }
+    private record RunMetrics(String mode, int taskCount, int completed, int failed, long elapsedMs, long memoryDeltaBytes) {
     }
 
-    private static String extractTitle(String html) {
-        if (html == null) {
-            return "no-title";
-        }
-        Matcher m = TITLE_PATTERN.matcher(html);
-        if (!m.find()) {
-            return "no-title";
-        }
-        return m.group(1).replaceAll("\\s+", " ").trim();
-    }
-
-    private static void printSummary(Queue<TaskResult> results) {
-        long total = results.size();
-        long success = results.stream().filter(r -> r.statusCode > 0).count();
-        long failed = total - success;
-        double avgMs = results.stream().mapToLong(r -> r.elapsedMs).average().orElse(0);
-
-        System.out.println("\nСводка:");
-        System.out.println("- всего обработано задач: " + total);
-        System.out.println("- успешных: " + success);
-        System.out.println("- с ошибкой: " + failed);
-        System.out.printf("- среднее время обработки: %.2f ms%n", avgMs);
-
-        results.stream().limit(5).forEach(r -> System.out.println(
-            "  task=" + r.taskId +
-            " status=" + r.statusCode +
-            " time=" + r.elapsedMs + "ms" +
-            " title=" + r.title +
-            " err=" + r.error
-        ));
-    }
-
-    private static void log(String message) {
-        System.out.printf("[%s][%s] %s%n", LocalTime.now().withNano(0), Thread.currentThread().getName(), message);
-    }
-
-    private record UrlTask(int id, String url) {
-    }
-
-    private record TaskResult(int taskId, String url, int statusCode, long elapsedMs, String title, String error) {
+    private record StructuredFailureDemoResult(
+        int taskCount,
+        int started,
+        int completed,
+        int interrupted,
+        boolean failureCaught,
+        String errorMessage
+    ) {
     }
 }
