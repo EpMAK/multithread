@@ -3,223 +3,249 @@ package ru.utmn.ermakov.multithread2;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class Multithread2Application {
-    public static void main(String[] args) throws InterruptedException {
-        System.out.println("=== Лабораторная: Future, invokeAll, ScheduledExecutorService ===\n");
+    public static void main(String[] args) {
+        List<String> ids = List.of("ITEM-101", "ITEM-102", "ITEM-103", "ITEM-ERR", "ITEM-104", "ITEM-105");
 
-        runFutureCancellationDemo();
-        runInvokeAllDemo();
-        runScheduledDemo();
-        runPeriodicDataAggregatorDemo();
-    }
-
-    private static void runFutureCancellationDemo() throws InterruptedException {
-        System.out.println("=== 1) Future и отмена долгой задачи ===");
-        ExecutorService pool = Executors.newFixedThreadPool(2);
+        DataAggregationService service = new DataAggregationService(6);
         try {
-            Future<String> future = pool.submit(() -> {
-                long started = System.nanoTime();
-                try {
-                    // Долгая задача: до 8 секунд с периодическими точками прерывания.
-                    for (int i = 0; i < 16; i++) {
-                        Thread.sleep(500);
-                    }
-                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-                    return "Задача завершилась за " + elapsedMs + " ms";
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new InterruptedException("Долгая задача прервана по cancel(true)");
-                }
-            });
+            System.out.println("=== Лабораторная: CompletableFuture + custom executor ===");
+            System.out.println("ID для обработки: " + ids);
+            System.out.println();
 
-            Thread.sleep(2500);
-            boolean cancelled = future.cancel(true);
+            long asyncStart = System.nanoTime();
+            List<FinalResult> asyncResults = service.fetchAllDataAsync(ids);
+            long asyncMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asyncStart);
 
-            System.out.println("cancel(true) вернул: " + cancelled);
-            System.out.println("future.isCancelled(): " + future.isCancelled());
-            System.out.println("future.isDone(): " + future.isDone());
+            long syncStart = System.nanoTime();
+            List<FinalResult> syncResults = service.fetchAllDataSync(ids);
+            long syncMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - syncStart);
 
-            try {
-                System.out.println("future.get(): " + future.get());
-            } catch (CancellationException e) {
-                System.out.println("future.get() -> CancellationException (ожидаемо)");
-            } catch (ExecutionException e) {
-                System.out.println("future.get() -> ExecutionException: " + e.getMessage());
-            }
-        } finally {
-            shutdownExecutor(pool, "futurePool");
-        }
-        System.out.println();
-    }
+            System.out.println("--- Асинхронные результаты ---");
+            asyncResults.forEach(System.out::println);
+            System.out.println();
 
-    private static void runInvokeAllDemo() throws InterruptedException {
-        System.out.println("=== 2) invokeAll() для 5 задач со случайной длительностью ===");
-        ExecutorService pool = Executors.newFixedThreadPool(5);
-        try {
-            List<java.util.concurrent.Callable<Integer>> tasks = new ArrayList<>();
-            for (int i = 1; i <= 5; i++) {
-                int taskId = i;
-                tasks.add(() -> {
-                    int delaySec = ThreadLocalRandom.current().nextInt(1, 4);
-                    Thread.sleep(delaySec * 1000L);
-                    return taskId * 10 + delaySec;
-                });
-            }
+            System.out.println("--- Синхронные результаты ---");
+            syncResults.forEach(System.out::println);
+            System.out.println();
 
-            long started = System.nanoTime();
-            List<Future<Integer>> futures = pool.invokeAll(tasks);
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-
-            int sum = 0;
-            for (int i = 0; i < futures.size(); i++) {
-                try {
-                    int value = futures.get(i).get();
-                    sum += value;
-                    System.out.println("task-" + (i + 1) + " result=" + value);
-                } catch (ExecutionException e) {
-                    System.out.println("task-" + (i + 1) + " failed: " + e.getCause());
+            System.out.println("Сравнение времени:");
+            System.out.println("- async: " + asyncMs + " ms");
+            System.out.println("- sync:  " + syncMs + " ms");
+            if (asyncMs > 0 && syncMs > 0) {
+                if (asyncMs < syncMs) {
+                    System.out.printf("- async быстрее в %.2f раза%n", (double) syncMs / asyncMs);
+                } else {
+                    System.out.printf("- sync быстрее в %.2f раза%n", (double) asyncMs / syncMs);
                 }
             }
-
-            System.out.println("Общее время invokeAll: " + elapsedMs + " ms");
-            System.out.println("Сумма результатов: " + sum);
         } finally {
-            shutdownExecutor(pool, "invokeAllPool");
+            service.shutdown();
         }
-        System.out.println();
     }
 
-    private static void runScheduledDemo() throws InterruptedException {
-        System.out.println("=== 3) ScheduledExecutorService: периодическая фоновая задача ===");
-        ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
-        try {
-            AtomicInteger tick = new AtomicInteger(0);
-            ScheduledFuture<?> monitorFuture = scheduler.scheduleAtFixedRate(() -> {
-                int current = tick.incrementAndGet();
-                System.out.println("[monitor] tick=" + current + " time=" + LocalTime.now());
-            }, 0, 1, TimeUnit.SECONDS);
+    static final class DataAggregationService {
+        private final ExecutorService executor;
 
-            Thread.sleep(4200);
-            boolean cancelled = monitorFuture.cancel(false);
-            System.out.println("Периодическая задача остановлена: " + cancelled);
-        } finally {
-            shutdownExecutor(scheduler, "scheduler");
-        }
-        System.out.println();
-    }
-
-    private static void runPeriodicDataAggregatorDemo() throws InterruptedException {
-        System.out.println("=== 4) PeriodicDataAggregator ===");
-
-        List<String> ids = List.of("USD", "EUR", "RUB", "KZT", "CNY", "JPY");
-        PeriodicDataAggregator aggregator = new PeriodicDataAggregator(ids, 2);
-
-        aggregator.start();
-        Thread.sleep(7000);
-        aggregator.stop();
-
-        System.out.println("Циклов агрегации выполнено: " + aggregator.getCycles());
-        System.out.println();
-    }
-
-    private static void shutdownExecutor(ExecutorService executor, String name) {
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            executor.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
-        System.out.println(name + " shutdown complete");
-    }
-
-    private static final class PeriodicDataAggregator {
-        private final List<String> entityIds;
-        private final int periodSeconds;
-        private final ScheduledExecutorService scheduler;
-        private final ExecutorService workers;
-        private final AtomicInteger cycles = new AtomicInteger(0);
-        private volatile ScheduledFuture<?> scheduledTask;
-
-        private PeriodicDataAggregator(List<String> entityIds, int periodSeconds) {
-            this.entityIds = entityIds;
-            this.periodSeconds = periodSeconds;
-            this.scheduler = Executors.newScheduledThreadPool(1);
-            this.workers = Executors.newFixedThreadPool(4);
+        DataAggregationService(int poolSize) {
+            this.executor = Executors.newFixedThreadPool(poolSize, new NamedDaemonThreadFactory("agg-worker-"));
         }
 
-        public void start() {
-            scheduledTask = scheduler.scheduleAtFixedRate(this::aggregateOnce, 0, periodSeconds, TimeUnit.SECONDS);
-        }
+        // Требуемый метод: получает список итоговых объектов, собранных параллельно.
+        public List<FinalResult> fetchAllDataAsync(List<String> ids) {
+            List<CompletableFuture<FinalResult>> futures = new ArrayList<>();
 
-        public void stop() {
-            if (scheduledTask != null) {
-                scheduledTask.cancel(false);
-            }
-            shutdownExecutor(scheduler, "aggregatorScheduler");
-            shutdownExecutor(workers, "aggregatorWorkers");
-        }
-
-        public int getCycles() {
-            return cycles.get();
-        }
-
-        private void aggregateOnce() {
-            int cycle = cycles.incrementAndGet();
-            System.out.println("[aggregator] cycle=" + cycle + " started");
-
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
-            for (String id : entityIds) {
-                CompletableFuture<Void> future = CompletableFuture
-                    .supplyAsync(() -> fetchEntityData(id), workers)
-                    .handle((data, throwable) -> {
-                        if (throwable != null) {
-                            System.out.println("[aggregator] " + id + " -> ERROR: " + throwable.getCause().getMessage());
-                        } else {
-                            System.out.println("[aggregator] " + id + " -> value=" + data.value + ", latency=" + data.latencyMs + " ms");
+            for (String id : ids) {
+                CompletableFuture<ItemInfo> itemFuture = CompletableFuture
+                    .supplyAsync(() -> fetchItemInfo(id), executor)
+                    .handle((value, error) -> {
+                        if (error != null) {
+                            log(id, "Item source failed: " + rootMessage(error));
+                            return ItemInfo.fallback(id);
                         }
-                        return null;
+                        return value;
                     });
-                futures.add(future);
+
+                CompletableFuture<RateInfo> rateFuture = CompletableFuture
+                    .supplyAsync(() -> fetchRateInfo(id), executor)
+                    .exceptionally(error -> {
+                        log(id, "Rate source failed: " + rootMessage(error));
+                        return RateInfo.fallback(id);
+                    });
+
+                CompletableFuture<FinalResult> combined = itemFuture
+                    .thenCombine(rateFuture, (item, rate) -> new CombinedRaw(id, item, rate))
+                    .thenApplyAsync(this::heavyTransform, executor)
+                    .thenApply(result -> {
+                        // thenApply для дополнительного форматирования.
+                        String label = result.combinedLabel() + " | checked=" + LocalTime.now().withNano(0);
+                        return result.withCombinedLabel(label);
+                    })
+                    .handle((result, error) -> {
+                        if (error != null) {
+                            log(id, "Combine/transform failed: " + rootMessage(error));
+                            return FinalResult.error(id, rootMessage(error));
+                        }
+                        return result;
+                    });
+
+                combined.thenAccept(result -> log(id, "Final ready -> status=" + result.status()));
+                futures.add(combined);
             }
 
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
-            System.out.println("[aggregator] cycle=" + cycle + " finished");
+            return futures.stream().map(CompletableFuture::join).toList();
         }
 
-        private EntityData fetchEntityData(String id) {
-            try {
-                int latency = ThreadLocalRandom.current().nextInt(150, 900);
-                Thread.sleep(latency);
-
-                // Имитация нестабильного внешнего источника.
-                if (ThreadLocalRandom.current().nextInt(100) < 25) {
-                    throw new IllegalStateException("Внешний источник недоступен");
+        // Синхронный вариант для сравнения производительности.
+        public List<FinalResult> fetchAllDataSync(List<String> ids) {
+            List<FinalResult> results = new ArrayList<>();
+            for (String id : ids) {
+                try {
+                    ItemInfo item = safeItemFetch(id);
+                    RateInfo rate = safeRateFetch(id);
+                    CombinedRaw raw = new CombinedRaw(id, item, rate);
+                    FinalResult transformed = heavyTransform(raw);
+                    String label = transformed.combinedLabel() + " | checked=" + LocalTime.now().withNano(0);
+                    results.add(transformed.withCombinedLabel(label));
+                    log(id, "Sync final ready -> status=" + transformed.status());
+                } catch (Exception e) {
+                    log(id, "Sync failed: " + e.getMessage());
+                    results.add(FinalResult.error(id, e.getMessage()));
                 }
+            }
+            return results;
+        }
 
-                double value = ThreadLocalRandom.current().nextDouble(10.0, 200.0);
-                return new EntityData(id, value, latency);
+        public void shutdown() {
+            executor.shutdown();
+            try {
+                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    executor.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                executor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+            System.out.println("executor shutdown complete");
+        }
+
+        private ItemInfo safeItemFetch(String id) {
+            try {
+                return fetchItemInfo(id);
+            } catch (RuntimeException e) {
+                log(id, "Item source failed (sync): " + e.getMessage());
+                return ItemInfo.fallback(id);
+            }
+        }
+
+        private RateInfo safeRateFetch(String id) {
+            try {
+                return fetchRateInfo(id);
+            } catch (RuntimeException e) {
+                log(id, "Rate source failed (sync): " + e.getMessage());
+                return RateInfo.fallback(id);
+            }
+        }
+
+        private ItemInfo fetchItemInfo(String id) {
+            randomDelay(250, 650);
+            if ("ITEM-ERR".equals(id)) {
+                throw new IllegalStateException("Item API 500 for " + id);
+            }
+            String title = "Product-" + id.substring(id.length() - 3);
+            double price = ThreadLocalRandom.current().nextDouble(20.0, 200.0);
+            return new ItemInfo(id, title, price, true);
+        }
+
+        private RateInfo fetchRateInfo(String id) {
+            randomDelay(200, 600);
+            // Имитируем редкую ошибку второго источника.
+            if (ThreadLocalRandom.current().nextInt(100) < 10) {
+                throw new IllegalStateException("Rate service timeout for " + id);
+            }
+            double usdRate = ThreadLocalRandom.current().nextDouble(430.0, 520.0);
+            return new RateInfo(id, usdRate, true);
+        }
+
+        // Тяжелое преобразование: thenApplyAsync(..., executor).
+        private FinalResult heavyTransform(CombinedRaw raw) {
+            randomDelay(120, 320);
+            double converted = raw.item.priceUsd() * raw.rate.usdToKzt();
+            String label = raw.item.title() + " @ " + String.format("%.2f KZT", converted);
+            String status = raw.item.ok() && raw.rate.ok() ? "OK" : "PARTIAL";
+            return new FinalResult(raw.id, label, converted, status, "-");
+        }
+
+        private static void randomDelay(int minMs, int maxMs) {
+            try {
+                Thread.sleep(ThreadLocalRandom.current().nextInt(minMs, maxMs));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new IllegalStateException("Операция прервана");
+                throw new CompletionException(new IllegalStateException("Interrupted"));
             }
+        }
+
+        private static String rootMessage(Throwable throwable) {
+            Throwable t = throwable;
+            while (t.getCause() != null) {
+                t = t.getCause();
+            }
+            return t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+        }
+
+        private static void log(String id, String message) {
+            System.out.printf("[%s][%s][%s] %s%n", LocalTime.now().withNano(0), Thread.currentThread().getName(), id, message);
         }
     }
 
-    private record EntityData(String id, double value, int latencyMs) {
+    private static final class NamedDaemonThreadFactory implements ThreadFactory {
+        private final AtomicInteger index = new AtomicInteger(1);
+        private final String prefix;
+
+        private NamedDaemonThreadFactory(String prefix) {
+            this.prefix = prefix;
+        }
+
+        @Override
+        public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, prefix + index.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        }
+    }
+
+    private record ItemInfo(String id, String title, double priceUsd, boolean ok) {
+        private static ItemInfo fallback(String id) {
+            return new ItemInfo(id, "fallback-item-" + id, 0.0, false);
+        }
+    }
+
+    private record RateInfo(String id, double usdToKzt, boolean ok) {
+        private static RateInfo fallback(String id) {
+            return new RateInfo(id, 500.0, false);
+        }
+    }
+
+    private record CombinedRaw(String id, ItemInfo item, RateInfo rate) {
+    }
+
+    public record FinalResult(String id, String combinedLabel, double finalValueKzt, String status, String error) {
+        private static FinalResult error(String id, String error) {
+            return new FinalResult(id, "ERROR", 0.0, "ERROR", error);
+        }
+
+        private FinalResult withCombinedLabel(String label) {
+            return new FinalResult(id, label, finalValueKzt, status, error);
+        }
     }
 }
